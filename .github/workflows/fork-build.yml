@@ -1,0 +1,99 @@
+name: Fork build APK
+
+on:
+  push:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    name: Build fork APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'oracle'
+          java-version: 21
+          cache: 'gradle'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          ndk-version: "27.2.12479018"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Android Rust targets
+        run: |
+          rustup target add armv7-linux-androideabi
+          rustup target add aarch64-linux-android
+          rustup target add i686-linux-android
+          rustup target add x86_64-linux-android
+
+      - name: Cache Rust target dir
+        uses: actions/cache@v3
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            evdev/src/main/rust/evdev_manager/target/
+          key: ${{ runner.os }}-rust-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-
+
+      # fork 里没有 CI_KEYSTORE 这个 secret，用自己的签名文件顶上
+      - name: Create signing keystore
+        run: |
+          mkdir -p ~/.android
+          if [ -n "${{ secrets.FORK_KEYSTORE }}" ]; then
+            echo "${{ secrets.FORK_KEYSTORE }}" | base64 --decode > ~/.android/debug.keystore
+          fi
+          if ! keytool -list -keystore ~/.android/debug.keystore -storepass android >/dev/null 2>&1; then
+            rm -f ~/.android/debug.keystore
+            keytool -genkeypair -v -keystore ~/.android/debug.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug, O=Android, C=US"
+          fi
+          keytool -list -keystore ~/.android/debug.keystore -storepass android
+
+      - name: Build assembleCi
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew assembleCi --no-daemon 2>&1 | tee build.log
+
+      - name: Collect APK
+        if: success()
+        run: |
+          mkdir -p out
+          find app/build/outputs/apk -name "*.apk" -exec cp {} out/KeyMapper.apk \;
+          ls -lh out
+
+      - name: Dump build log on failure
+        if: failure()
+        run: |
+          git config user.email ci@local
+          git config user.name ci
+          cp build.log ci-build.log 2>/dev/null || echo "no build.log" > ci-build.log
+          git checkout -B ci-log
+          git add -f ci-build.log
+          git commit -m "ci log" || true
+          git push -f origin ci-log
+
+      - name: Publish APK
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: km-${{ github.run_number }}
+          name: Fork build ${{ github.run_number }}
+          files: out/KeyMapper.apk
+          generate_release_notes: false
